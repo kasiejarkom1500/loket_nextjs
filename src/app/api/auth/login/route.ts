@@ -1,3 +1,43 @@
+// Simpan sebagai: src/app/api/auth/login/route.ts
+// (timpa file lama yang sedang konflik)
+//
+// VERSI GABUNGAN (merge master + origin/feature/admin-levels)
+// Selesai konflik di 3 tempat:
+//
+// 1. role default:
+//    - HEAD (master): null
+//    - admin-levels: "ADMIN"
+//    -> Dipakai null sebagai dasar. ADMIN hanya untuk ADMIN_PENILAIAN
+//       (lihat poin 2), sesuai permintaan "admin default login petugas".
+//
+// 2. Blok mode admin:
+//    - admin-levels: if (mode === "admin") ... else if (adminLevel !== "ADMIN_PENILAIAN")
+//    -> `mode` sudah dihapus dari login (tidak ada lagi Mode Login di
+//       halaman login), jadi blok itu tidak bisa dipakai apa adanya.
+//    -> Diganti: kalau adminLevel === "ADMIN_PENILAIAN", langsung
+//       masuk sebagai ADMIN tanpa cek penugasan. Admin penilaian
+//       memang tidak bertugas di loket, jadi tidak boleh dipaksa
+//       jadi petugas / role null.
+//    -> Selain itu (SUPER_ADMIN, ADMIN_OPERASIONAL, dan petugas biasa
+//       tanpa adminLevel) semuanya dicek penugasannya hari ini.
+//
+// 3. Tanpa penugasan:
+//    - admin-levels: SUPER_ADMIN / ADMIN_OPERASIONAL diminta pilih
+//      Mode Pengganti di login (needsSubstituteChoice).
+//    - HEAD: role = null, menu terbatas.
+//    -> Dipakai HEAD: role = null. Mode Pengganti TIDAK di login lagi,
+//       pilihannya ada di dropdown profil setelah login, lewat
+//       POST /api/auth/switch-mode.
+//
+// - adminLevel dari branch admin-levels dipertahankan: dibaca dari
+//   user.adminLevel (tipe Prisma AdminLevel | null, jangan di-cast
+//   ke string), disimpan di session, dan dikembalikan di response.
+// - isAdmin TIDAK dimasukkan ke session: SessionPayload di lib/auth.ts
+//   versi admin-levels tidak lagi punya isAdmin, hanya adminLevel.
+//   isAdmin hanya dihitung di sini untuk response JSON di bawah.
+//   switch-mode / AppNav / me yang masih memakai isAdmin perlu dicek
+//   terpisah, apakah sudah pindah ke adminLevel.
+
 import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { prisma } from "@/lib/prisma";
@@ -15,8 +55,6 @@ export async function POST(request: Request) {
   const body = await request.json();
   const username = typeof body?.username === "string" ? body.username : "";
   const password = typeof body?.password === "string" ? body.password : "";
-  const mode =
-    body?.mode === "admin" || body?.mode === "staff" ? body.mode : "staff";
 
   if (!username || !password) {
     return NextResponse.json(
@@ -38,20 +76,31 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid credentials" }, { status: 401 });
   }
 
-  let role: "ADMIN" | "LAYANAN_PUBLIK" | "PERMINTAAN_DATA" | null = "ADMIN";
+  // Level admin dari branch feature/admin-levels.
+  // Nilainya: "SUPER_ADMIN", "ADMIN_OPERASIONAL",
+  // "ADMIN_PENILAIAN", atau null untuk petugas biasa.
+  // Jangan di-cast ke string: user.adminLevel sudah bertipe
+  // Prisma AdminLevel | null, dan SessionPayload di lib/auth.ts
+  // mengharapkan tipe itu persis (bukan string | null).
+  const adminLevel = user.adminLevel ?? null;
+  const isAdmin = adminLevel !== null && adminLevel !== undefined;
+
+  let role: "ADMIN" | "LAYANAN_PUBLIK" | "PERMINTAAN_DATA" | null = null;
   let shift: "PAGI" | "SIANG" | null = null;
   let assignmentId: number | null = null;
   let counterId: number | null = null;
   let isSubstitute = false;
 
-  if (mode === "admin") {
-    if (!user.isAdmin) {
-      return NextResponse.json(
-        { error: "Akun bukan admin." },
-        { status: 403 },
-      );
-    }
+  if (adminLevel === "ADMIN_PENILAIAN") {
+    // Admin penilaian langsung masuk sebagai ADMIN, tanpa cek penugasan.
+    // Ini satu-satunya pengecualian dari "admin default petugas".
+    role = "ADMIN";
+    shift = null;
+    assignmentId = null;
+    counterId = null;
   } else {
+    // Default login semua akun lain adalah Petugas, termasuk
+    // SUPER_ADMIN dan ADMIN_OPERASIONAL. Cek penugasan hari ini.
     const loginEligibleShifts = await getLoginEligibleShifts();
     const currentShift = loginEligibleShifts[0] ?? (await getCurrentShift());
     const { start, end } = getTodayRange();
@@ -86,28 +135,13 @@ export async function POST(request: Request) {
         .find(Boolean);
 
     if (!assignment) {
-      if (user.isAdmin) {
-        const substituteRole = body?.substituteRole;
-        if (substituteRole !== "LAYANAN_PUBLIK" && substituteRole !== "PERMINTAAN_DATA") {
-          const counters = await prisma.counter.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } });
-          return NextResponse.json({ error: "Pilih mode pengganti.", needsSubstituteChoice: true, roles: ["LAYANAN_PUBLIK", "PERMINTAAN_DATA"], counters }, { status: 400 });
-        }
-        role = substituteRole;
-        shift = currentShift;
-        assignmentId = null;
-        isSubstitute = true;
-        if (role === "LAYANAN_PUBLIK") {
-          const requestedCounterId = Number(body?.counterId);
-          const counter = Number.isInteger(requestedCounterId) ? await prisma.counter.findUnique({ where: { id: requestedCounterId }, select: { id: true } }) : null;
-          if (!counter) return NextResponse.json({ error: "Loket tidak valid." }, { status: 400 });
-          counterId = counter.id;
-        }
-      } else {
-        role = null;
-        shift = null;
-        assignmentId = null;
-        counterId = null;
-      }
+      // Tanpa penugasan hari ini (admin maupun petugas): masuk dengan
+      // role null, menu terbatas (Rekap Saya + Akun), seperti di AppNav.
+      // Pilihan Admin / Pengganti ada di dropdown profil setelah login.
+      role = null;
+      shift = null;
+      assignmentId = null;
+      counterId = null;
     } else {
       role = assignment.role;
       shift = assignment.shift;
@@ -121,6 +155,7 @@ export async function POST(request: Request) {
         );
       }
     }
+    void currentShift;
   }
 
   const token = await signSession(
@@ -132,7 +167,11 @@ export async function POST(request: Request) {
       role,
       shift,
       assignmentId,
-      isAdmin: user.isAdmin,
+      adminLevel,
+      // isAdmin TIDAK dimasukkan ke session lagi: SessionPayload di
+      // lib/auth.ts (versi admin-levels) tidak lagi punya isAdmin,
+      // hanya adminLevel. isAdmin tetap dipakai di response JSON di
+      // bawah, untuk kompatibilitas, tapi bukan bagian session.
       ...(isSubstitute ? { isSubstitute: true } : {}),
     },
     SESSION_SECONDS,
@@ -142,8 +181,9 @@ export async function POST(request: Request) {
     ok: true,
     counterId,
     role,
+    adminLevel,
+    isAdmin,
     nama: user.nama,
-    mode,
   });
 
   response.cookies.set({

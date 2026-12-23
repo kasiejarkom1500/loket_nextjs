@@ -7,13 +7,15 @@
     "prebuild": "prisma generate",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "migrate:admin-levels": "node scripts/migrate-admin-levels.js"
   },
   "dependencies": {
     "@prisma/client": "^6.19.2",
     "@types/luxon": "^3.7.1",
     "@whiskeysockets/baileys": "^7.0.0-rc13",
     "bcryptjs": "^3.0.2",
+    "exceljs": "^4.4.0",
     "firebase": "^12.0.0",
     "firebase-admin": "^13.5.0",
     "jose": "^6.1.0",
